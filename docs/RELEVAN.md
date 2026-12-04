@@ -126,8 +126,11 @@ So `send_feedback` defaults to false. Turn it on and the agent gets a
 `report_relevant_result` tool for the results it judged relevant; every report
 is sent with `source: "eval"` — the value the API defines for a benchmark run
 rather than real traffic — and `actionName: "llm_judgment"`, since it is the
-agent's own judgment with no human confirming it. The hidden labels are never
-sent, because the adapter cannot see them.
+agent's own judgment with no human confirming it. Each report carries the
+`queryId` of the latest search that returned the document, because the API
+rejects feedback on a document that the named search did not return. A document
+that no search returned is refused before any request. The hidden labels are
+never sent, because the adapter cannot see them.
 
 Runs made with feedback on are not comparable to runs made with it off, and are
 not reproducible against each other. The manifest records the setting.

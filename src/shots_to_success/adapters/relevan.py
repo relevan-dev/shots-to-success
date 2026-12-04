@@ -133,9 +133,9 @@ class RelevanAdapter(SearchAdapter):
         self._mapping_hash: str | None = None
         self._skill_doc: str | None = None
         self._documents_indexed: int | None = None
-        # Filled by the most recent search, so feedback can be attributed to it.
-        self._last_query_id: str | None = None
-        self._last_positions: dict[str, int] = {}
+        # doc_id -> (queryId, rank) of the latest search that returned it. The
+        # API rejects feedback whose objectId the named search did not return.
+        self._served: dict[str, tuple[str, int]] = {}
         self._built = False
 
     # -- build -----------------------------------------------------------
@@ -279,9 +279,9 @@ class RelevanAdapter(SearchAdapter):
                 ToolSpec(
                     name="report_relevant_result",
                     description=(
-                        "Report that a result from your last search satisfies "
-                        "the information need. This is your own judgment, and "
-                        "it does not change the current results."
+                        "Report that a result one of your searches returned "
+                        "satisfies the information need. This is your own "
+                        "judgment, and it does not change the current results."
                     ),
                     input_schema={
                         "type": "object",
@@ -359,8 +359,10 @@ class RelevanAdapter(SearchAdapter):
         hits = [self._to_hit(row) for row in rows]
         total = context.get("totalHits")
 
-        self._last_query_id = context.get("queryId")
-        self._last_positions = {hit.doc_id: i for i, hit in enumerate(hits)}
+        query_id = context.get("queryId")
+        if query_id:
+            for i, hit in enumerate(hits):
+                self._served[hit.doc_id] = (query_id, i)
 
         body = {
             "query": query,
@@ -462,19 +464,24 @@ class RelevanAdapter(SearchAdapter):
         doc_id = str(args.get("doc_id") or "")
         if not doc_id:
             return ToolResponse(error="`doc_id` must be a non-empty string.")
-        if self._last_query_id is None:
+        served = self._served.get(doc_id)
+        if served is None:
             return ToolResponse(
-                error="Run a search before reporting a result from one."
+                error=(
+                    f"No search returned {doc_id!r}. Report only a result "
+                    "that a search returned."
+                )
             )
+        query_id, served_position = served
         position = args.get("position")
         if position is None:
-            position = self._last_positions.get(doc_id)
+            position = served_position
         payload: dict[str, Any] = {
             "actionName": "llm_judgment",
             # Never "production": these judgments come from a benchmark run,
             # not from a real user or agent session.
             "source": "eval",
-            "queryId": self._last_query_id,
+            "queryId": query_id,
             "objectId": _encode_id(doc_id),
         }
         if position is not None:

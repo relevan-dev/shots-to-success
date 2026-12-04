@@ -40,6 +40,8 @@ class FakeApi:
         self.feedback: list[dict[str, Any]] = []
         self.calls: list[tuple[str, str]] = []
         self.searches: list[dict[str, Any]] = []
+        #: queryId -> the ids that search returned, as the API's registry keeps them.
+        self.served: dict[str, set[str]] = {}
         self.ready = True
         self.queue: list[tuple[int, dict[str, str], str]] = []
 
@@ -119,6 +121,12 @@ class FakeApi:
         if suffix == "/skill":
             return 200, "# products\n\nSearchable fields: title, text.\n"
         if suffix == "/feedback":
+            served = self.served.get(body.get("queryId", ""))
+            if body.get("actionName") != "conversion":
+                if served is None:
+                    return 400, {"message": "Unknown or expired queryId"}
+                if body.get("objectId") is not None and body["objectId"] not in served:
+                    return 400, {"message": "objectId is not a result of the search"}
             self.feedback.append(body)
             return 202, {"message": "accepted"}
         if suffix == "/search":
@@ -152,6 +160,8 @@ class FakeApi:
         results.sort(key=lambda r: (-r["score"], r["id"]))
         results = results[: int(body.get("size") or 10)]
         matched_terms = sorted({t for r in results for t in r["matchedTerms"]})
+        query_id = f"query-{len(self.searches)}"
+        self.served[query_id] = {r["id"] for r in results}
         return 200, {
             "took": 3,
             "results": results,
@@ -164,7 +174,7 @@ class FakeApi:
                 "suggestions": "try fewer terms",
                 "searchableFields": ["title", "text"],
                 "sessionId": "session-1",
-                "queryId": "query-1",
+                "queryId": query_id,
             },
         }
 
@@ -587,6 +597,43 @@ def test_feedback_is_sent_as_an_eval_judgment_against_the_last_query(api):
     assert sent["queryId"] == "query-1"
     assert sent["objectId"] == "1"
     assert sent["position"] == 0
+
+
+def test_feedback_names_the_search_that_returned_the_document(api):
+    adapter = FakeRelevanAdapter(api, poll_interval=0.0, send_feedback=True)
+    adapter.build(iter(CORPUS), dataset_name="tiny", cache_key="abc123")
+    tools(adapter)["search"].handler({"query": "red chair"})
+    tools(adapter)["search"].handler({"query": "oak table"})
+    response = tools(adapter)["report_relevant_result"].handler({"doc_id": "1"})
+    assert response.error is None
+    sent = api.feedback[-1]
+    assert sent["queryId"] == "query-1"
+    assert sent["objectId"] == "1"
+    assert sent["position"] == 0
+
+
+def test_feedback_names_the_latest_search_that_returned_the_document(api):
+    adapter = FakeRelevanAdapter(api, poll_interval=0.0, send_feedback=True)
+    adapter.build(iter(CORPUS), dataset_name="tiny", cache_key="abc123")
+    tools(adapter)["search"].handler({"query": "chair"})
+    tools(adapter)["search"].handler({"query": "blue chair"})
+    tools(adapter)["search"].handler({"query": "oak table"})
+    response = tools(adapter)["report_relevant_result"].handler({"doc_id": "2"})
+    assert response.error is None
+    sent = api.feedback[-1]
+    assert sent["queryId"] == "query-2"
+    assert sent["position"] == 0
+
+
+def test_feedback_on_a_document_no_search_returned_is_refused(api):
+    adapter = FakeRelevanAdapter(api, poll_interval=0.0, send_feedback=True)
+    adapter.build(iter(CORPUS), dataset_name="tiny", cache_key="abc123")
+    tools(adapter)["search"].handler({"query": "red chair"})
+    response = tools(adapter)["report_relevant_result"].handler(
+        {"doc_id": "doc/3 with spaces"}
+    )
+    assert response.error
+    assert not any(path.endswith("/feedback") for _, path in api.calls)
 
 
 def test_feedback_before_a_search_is_refused(api):
